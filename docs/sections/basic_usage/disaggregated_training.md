@@ -530,46 +530,36 @@ supervisor handles that lifecycle.
 
 ## Resume and freshness
 
-For every new online attempt, the consumer database and its WAL/SHM sidecars
-must not exist. The launcher checks that rule on global rank 0.
+Online checkpoints automatically save the next position in the seeded prompt
+stream and any unacknowledged gaps below it. Use the same run ID, immutable
+prompt data, preprocessing, seed, epoch count and trainer topology on restart.
 
-### Rebuild after losing the producer and feature store
+### Restart the whole job
 
-Set `training.rebuild_online_stream=true` **from the first launch**. For a
-restart, use the same run ID, immutable prompt data, preprocessing, seed, epoch
-count and trainer topology. Start fresh capture services and use a new control
-directory and database. With automatic role selection both processes restart.
+Start fresh capture services and use a new control directory. If you set
+`consumer_state_dir`, use a fresh directory there too. With no existing database,
+single-node `--role auto` launches both processes. For multi-node jobs, launch
+the producer and consumers separately with the same checkpoint.
 
 ```bash
-specforge train -c run.yaml training.rebuild_online_stream=true
-specforge train -c run.yaml training.rebuild_online_stream=true \
-  training.resume_from=outputs/run/run-latest \
+specforge train -c run.yaml training.resume_from=outputs/run/run-latest \
   deployment.disaggregated.control_dir=control/attempt-2
 ```
 
-Each checkpoint stores the next shuffled position and the unacknowledged gaps
-below it. The producer regenerates those gaps and the remaining prompts.
-Updates since the checkpoint are replayed. Concurrent capture can change
-batch order. Checkpoints without this state cannot rebuild the stream.
+The producer regenerates gaps and subsequent prompts. Updates since the last
+checkpoint are replayed. Concurrent capture can change batch order.
 
-### Resume only the consumer (default)
+### Resume only the consumer
 
-This mode requires the retained database and a matching checkpoint.
+When the database exists, automatic selection keeps the original producer and
+resumes the consumer. Reuse the same control directory, store ID, output
+directory and Mooncake objects. The durable acknowledgement step must match
+the checkpoint. A mismatch fails rather than silently skipping samples.
+Older checkpoints without stream progress require this retained state.
 
 ```bash
-specforge train -c run.yaml --role consumer \
-  training.resume_from=outputs/run/run-latest
+specforge train -c run.yaml --role consumer training.resume_from=outputs/run/run-latest
 ```
-
-With the default `--role auto`, a disaggregated config containing
-`training.resume_from` resolves to consumer-only. Explicit `--role both` is
-rejected because producers are never resumed. Reuse the same control directory,
-store id, run id, output directory, consumer topology, and Mooncake objects.
-The durable optimizer-step acknowledgement must equal the checkpoint step.
-Because acknowledgements may advance between periodic checkpoints, a crash in
-that interval is deliberately rejected instead of replaying already-consumed
-samples or silently skipping optimizer state; use a more frequent save interval
-when that recovery window matters.
 
 Offline disaggregated resume also launches only the consumer against the
 retained manifest/store. Changing trainer world size during exact optimizer

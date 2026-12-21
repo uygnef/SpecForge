@@ -264,17 +264,23 @@ def _distributed_state(env: Mapping[str, str]) -> bool:
 
 
 def _resolve_role(
-    cfg: Config, requested: LaunchRole, *, distributed: bool
+    cfg: Config, requested: LaunchRole, *, distributed: bool, env: Mapping[str, str]
 ) -> Literal["all", "producer", "consumer", "both"]:
     disaggregated = cfg.deployment.mode == "disaggregated"
     if requested == "auto":
         legacy_role = cfg.training.role
         if disaggregated and legacy_role in ("producer", "consumer"):
             requested = legacy_role
-        elif (
-            disaggregated and cfg.resume_path and not cfg.training.rebuild_online_stream
-        ):
+        elif disaggregated and cfg.resume_path:
             requested = "consumer"
+            if (
+                cfg.mode == "online"
+                and not distributed
+                and cfg.deployment.trainer.nnodes == 1
+            ):
+                database = _consumer_database(cfg, env)
+                if database and not os.path.exists(database):
+                    requested = "both"
         else:
             requested = "both" if disaggregated else "all"
 
@@ -282,11 +288,7 @@ def _resolve_role(
         raise ValueError("disaggregated training does not support --role all")
     if not disaggregated and requested != "all":
         raise ValueError("--role producer/consumer/both requires disaggregated mode")
-    if (
-        requested == "both"
-        and cfg.resume_path
-        and not cfg.training.rebuild_online_stream
-    ):
+    if requested == "both" and cfg.resume_path and cfg.mode != "online":
         raise ValueError(
             "--role both cannot resume a disaggregated producer; use --role consumer"
         )
@@ -985,6 +987,16 @@ def _trainer_command(
     return CommandSpec(role, tuple([*launch, *distributed_entry, *worker_args]), env)
 
 
+def _consumer_database(cfg: Config, env: Mapping[str, str]) -> Optional[str]:
+    deployment = cfg.deployment.disaggregated
+    if deployment is None:
+        return env.get("DISAGG_DB")
+    return str(
+        Path(deployment.consumer_state_dir or deployment.control_dir)
+        / "consumer.sqlite"
+    )
+
+
 def _validate_consumer_database(
     cfg: Config,
     *,
@@ -1000,26 +1012,20 @@ def _validate_consumer_database(
         or role not in ("consumer", "both")
     ):
         return
-    database = launch_env.get("DISAGG_DB") or base_env.get("DISAGG_DB")
-    deployment = cfg.deployment.disaggregated
-    if not database and deployment is not None:
-        state_dir = deployment.consumer_state_dir or deployment.control_dir
-        database = str(Path(state_dir) / "consumer.sqlite")
+    database = launch_env.get("DISAGG_DB") or _consumer_database(cfg, base_env)
     if not database:
         raise ValueError("online disaggregated consumer requires a metadata database")
     state_owner = int(base_env["RANK"]) == 0 if distributed else node_rank in (None, 0)
-    if cfg.resume_path and not cfg.training.rebuild_online_stream:
-        if state_owner and not os.path.exists(database):
-            raise ValueError(
-                f"consumer resume requires the retained metadata database: {database}"
-            )
+    if not state_owner or (
+        cfg.resume_path and role == "consumer" and os.path.exists(database)
+    ):
         return
     stale = [
         path
         for path in (database, f"{database}-wal", f"{database}-shm")
         if os.path.exists(path)
     ]
-    if state_owner and stale:
+    if stale:
         raise ValueError(
             "online consumer metadata database must use a fresh attempt path; "
             f"found {stale}"
@@ -1145,7 +1151,7 @@ def build_launch_plan(
                     "managed_local requires a fresh control_dir, but it already "
                     f"exists: {deployment.control_dir}"
                 )
-    role = _resolve_role(cfg, requested_role, distributed=distributed)
+    role = _resolve_role(cfg, requested_role, distributed=distributed, env=base_env)
     if cfg.mode == "online" and role in ("producer", "both"):
         resolve_dispatch_watermarks(cfg, env=base_env)
     topology = cfg.deployment.trainer

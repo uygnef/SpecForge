@@ -683,20 +683,19 @@ def _build_online(
     preflight_model_bundle: Optional[Callable] = None,
     claim_token: Optional[str] = None,
 ):
+    from specforge.launch import OnlineProgress
     from specforge.training.assembly import (
         TrainingRun,
         _dataloader_num_workers,
         _load_input_tools,
         _profiling_options,
+        _prompt_cache_key,
     )
 
     modality = cfg.model.input_modality
     streaming = algorithm.providers.server_streaming_for(modality)
     online_progress = None
-    if cfg.training.rebuild_online_stream:
-        from specforge.launch import OnlineProgress
-        from specforge.training.assembly import _prompt_cache_key
-
+    if cfg.training.role == "producer" or _primary_rank():
         dp, accumulation = _online_dp_and_accumulation(cfg)
         plan = {
             "prompts": _prompt_cache_key(cfg),
@@ -711,6 +710,10 @@ def _build_online(
         )
     channel_path = _env("DISAGG_REF_CHANNEL")
     if cfg.training.role == "producer":
+        if online_progress is None:
+            raise ValueError(
+                "checkpoint has no online progress, resume requires the retained consumer"
+            )
         trainer_cfg = cfg.deployment.trainer
         cfg.validate_world_size(trainer_cfg.nnodes * trainer_cfg.nproc_per_node)
         _claim_fresh_control_path(

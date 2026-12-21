@@ -1140,10 +1140,6 @@ class LaunchPlanTest(unittest.TestCase):
                 ),
                 "nnodes=1",
             ),
-            "resume": (
-                lambda raw: raw["training"].update(resume_from="checkpoint"),
-                "does not support resume",
-            ),
             "persisted role": (
                 lambda raw: raw["training"].update(role="producer"),
                 "persisted training role",
@@ -2358,13 +2354,11 @@ class LaunchPlanTest(unittest.TestCase):
             self.assertEqual(plan.role, "consumer")
 
             os.remove(database)
-            with self.assertRaisesRegex(ValueError, "retained metadata database"):
-                build_launch_plan(
-                    resumed,
-                    config_path="run.yaml",
-                    requested_role="consumer",
-                    env=MOONCAKE_ENV,
-                )
+            plan = build_launch_plan(resumed, config_path="run.yaml", env=MOONCAKE_ENV)
+            self.assertEqual(plan.role, "both")
+            open(database + "-wal", "a").close()
+            with self.assertRaisesRegex(ValueError, "fresh attempt path"):
+                build_launch_plan(resumed, config_path="run.yaml", env=MOONCAKE_ENV)
 
     def test_unnamed_runtime_refuses_an_fsdp_checkpoint_before_a_worker_starts(self):
         """A consumer that fails after it starts costs the attempt its captures."""
@@ -2579,23 +2573,8 @@ class LaunchPlanTest(unittest.TestCase):
         ).render()
         self.assertNotIn("user:pass", malformed_port)
 
-    def test_online_rebuild_launches_both_with_a_fresh_database(self):
-        with tempfile.TemporaryDirectory() as root:
-            raw = _config(mode="disaggregated").model_dump()
-            raw["deployment"]["disaggregated"]["control_dir"] = root
-            raw["training"].update(
-                resume_from="/checkpoint/latest", rebuild_online_stream=True
-            )
-            cfg = Config.model_validate(raw)
-            plan = build_launch_plan(cfg, config_path="run.yaml", env=MOONCAKE_ENV)
-            self.assertEqual(plan.role, "both")
-            open(os.path.join(root, "consumer.sqlite"), "a").close()
-            with self.assertRaisesRegex(ValueError, "fresh attempt path"):
-                build_launch_plan(cfg, config_path="run.yaml", env=MOONCAKE_ENV)
-
-    def test_explicit_both_rejects_consumer_only_resume(self):
-        cfg = _config(mode="disaggregated")
-        raw = cfg.model_dump()
+    def test_explicit_both_rejects_offline_consumer_only_resume(self):
+        raw = _offline_disaggregated_config().model_dump()
         raw["training"]["resume_from"] = "/checkpoint/latest"
         cfg = Config.model_validate(raw)
         with self.assertRaisesRegex(ValueError, "--role consumer"):

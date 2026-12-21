@@ -109,8 +109,8 @@ class TestSharedPlaneConsumerResume(unittest.TestCase):
             return SimpleNamespace()
 
         if (
-            resume_from is not None
-            and not kwargs.get("online_progress")
+            resume_from
+            and os.path.exists(self.db)
             and self.channel.consumer_quantum() is None
         ):
             self.channel.publish_consumer_quantum(1)
@@ -211,9 +211,12 @@ class TestSharedPlaneConsumerResume(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incompatible online progress"):
             OnlineProgress.restore(path, "run0", dict(plan, seed=0))
 
+        progress = OnlineProgress.restore(path, "run0", plan)
+        with self.assertRaisesRegex(RuntimeError, "ahead of.*checkpoint"):
+            self._build(resume_from=path, online_progress=progress)
+
         self.db = os.path.join(self.work, "new.sqlite")
         self.channel = StreamingRefChannel(os.path.join(self.work, "fresh.jsonl"))
-        progress = OnlineProgress.restore(path, "run0", plan)
         self.assertEqual(progress.pending, {0})
         _, second, _ = self._build(resume_from=path, online_progress=progress)
         self.assertTrue(second["ref_source"]["prepositioned"])
@@ -224,6 +227,11 @@ class TestSharedPlaneConsumerResume(unittest.TestCase):
             progress.snapshot(2), dict(plan=plan, next_position=2, pending=[])
         )
         second["controller"].store.close()
+
+    def test_old_checkpoint_cannot_rebuild_without_a_ledger(self):
+        with self.assertRaisesRegex(ValueError, "retained metadata database"):
+            self._build(resume_from=self._checkpoint(1))
+        self.assertFalse(os.path.exists(self.db))
 
     def test_marker_ahead_of_checkpoint_is_rejected(self):
         self._seed_ledger(acked=("s0",), step=2)

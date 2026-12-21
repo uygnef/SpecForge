@@ -451,12 +451,14 @@ class OnlineProgress:
         )
 
     @classmethod
-    def restore(cls, path: str, run_id: str, plan: dict) -> OnlineProgress:
+    def restore(cls, path: str, run_id: str, plan: dict) -> Optional[OnlineProgress]:
         from specforge.training.checkpoint import CheckpointManager
 
         state = CheckpointManager.recorded_state(path)
         saved = state.get("online_progress")
-        if not saved or saved["plan"] != plan or state["run_id"] != run_id:
+        if saved is None:
+            return None  # Older checkpoints require the retained consumer ledger.
+        if saved["plan"] != plan or state["run_id"] != run_id:
             raise ValueError(
                 "missing or incompatible online progress for this run and prompt plan"
             )
@@ -1808,9 +1810,8 @@ def build_disagg_online_consumer(
     shared feature-store objects after durable acknowledgement while other SP
     peers retire only their process-local consumer tracking.
 
-    With ``online_progress``, the producer reconstructs the remaining stream
-    and the consumer uses a fresh ledger. By default, ``resume_from`` is
-    consumer-only. Rank 0 reconciles the retained SQLite
+    With a fresh database the producer reconstructs the remaining stream
+    from checkpointed progress. Otherwise rank 0 reconciles the retained SQLite
     ledger, skips optimizer-durable refs, requeues the unacked tail, and requires
     the durable marker to match the checkpoint step. The producer and original
     data plane must still be available; this does not restart a producer.
@@ -1898,6 +1899,16 @@ def build_disagg_online_consumer(
     setup_exc = None
     if layout.rank == 0:
         try:
+            # Test before SQLite creates the database. A retained ledger must
+            # still match the checkpoint, even when it contains a cursor.
+            retained = resume_from is not None and (
+                metadata_store is not None
+                or (metadata_db_path and os.path.exists(metadata_db_path))
+            )
+            if resume_from and not retained and online_progress is None:
+                raise ValueError(
+                    "checkpoint has no online progress, resume requires the retained metadata database"
+                )
             store = _resolve_metadata_store(metadata_store, metadata_db_path)
             owns_metadata_store = metadata_store is None and store is not None
             if store is None or isinstance(store, NoOpMetadataStore):
@@ -1914,7 +1925,7 @@ def build_disagg_online_consumer(
             skip_ids = None
             requeued_ids = None
             committed = store.committed_count()
-            if resume_from is None or online_progress is not None:
+            if not retained:
                 if committed > 0:
                     raise ValueError(
                         f"metadata store already holds {committed} committed "
@@ -1990,7 +2001,7 @@ def build_disagg_online_consumer(
                     consumer_dispatch,
                     layout.dp_size * batch_size * accumulation_steps,
                 ),
-                allow_existing=resume_from is not None and online_progress is None,
+                allow_existing=retained,
             )
         except BaseException as exc:
             setup_exc = exc

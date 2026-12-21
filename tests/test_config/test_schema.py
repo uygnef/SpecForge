@@ -460,7 +460,7 @@ class ConfigSchemaTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "vocab_mapping_path"):
             resolve_run(Config.model_validate(missing))
 
-    def test_resume_allows_trainers_and_rejects_producer(self):
+    def test_resume_allows_trainers_and_online_producer(self):
         local = Config.model_validate(
             {
                 **MINIMAL,
@@ -486,8 +486,9 @@ class ConfigSchemaTest(unittest.TestCase):
         producer_payload["training"].update(
             {"role": "producer", "resume_from": "/checkpoints/run-latest"}
         )
-        with self.assertRaisesRegex(ValidationError, "trainer role"):
-            Config.model_validate(producer_payload)
+        self.assertEqual(
+            Config.model_validate(producer_payload).training.role, "producer"
+        )
 
     def test_capture_server_gpu_put_requires_an_rdma_transport(self):
         payload = _managed_local_payload(ep_size=1)
