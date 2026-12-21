@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional
 
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -422,6 +422,51 @@ def _resolve_metadata_store(
     return None
 
 
+@dataclass
+class OnlineProgress:
+    """Positions in the seeded, shuffled stream, independent of capture order."""
+
+    plan: dict
+    next_position: int = 0
+    pending: set[int] = field(default_factory=set)
+
+    def acknowledge(self, sample_ids: list[str]) -> None:
+        # Only rank zero sees the union of all DP shards. A slow capture may
+        # leave a hole across many optimizer steps, even across epochs.
+        for sample_id in sample_ids:
+            position = int(sample_id.rsplit(":position-", 1)[1])
+            if position < self.next_position:
+                self.pending.remove(position)
+            else:
+                self.pending.update(range(self.next_position, position))
+                self.next_position = position + 1
+
+    def snapshot(self, step: int) -> dict:
+        if self.next_position - len(self.pending) != step * self.plan["batch"]:
+            raise ValueError("online progress does not match the optimizer step")
+        return dict(
+            plan=self.plan,
+            next_position=self.next_position,
+            pending=sorted(self.pending),
+        )
+
+    @classmethod
+    def restore(cls, path: str, run_id: str, plan: dict) -> OnlineProgress:
+        from specforge.training.checkpoint import CheckpointManager
+
+        state = CheckpointManager.recorded_state(path)
+        saved = state.get("online_progress")
+        if not saved or saved["plan"] != plan or state["run_id"] != run_id:
+            raise ValueError(
+                "missing or incompatible online progress for this run and prompt plan"
+            )
+        cursor = cls(plan, saved["next_position"], set(saved["pending"]))
+        if any(i < 0 or i >= cursor.next_position for i in cursor.pending):
+            raise ValueError("invalid pending online position")
+        cursor.snapshot(state["global_step"])
+        return cursor
+
+
 def _checkpoint_global_step(resume_from: str) -> int:
     """Read the shared checkpoint step without requiring a rank-state file.
 
@@ -569,14 +614,35 @@ def _iter_epoch_online_prompt_batches(
     *,
     seed: int = 0,
     batch_size: int = 4096,
+    progress: Optional[OnlineProgress] = None,
 ):
     """Yield a shuffled epoch while bounding expanded token-list residency."""
+    first = 0
+    if progress is not None:
+        first = max(
+            0,
+            min(progress.pending, default=progress.next_position)
+            - epoch * len(prompts),
+        )
+        if first >= len(prompts):
+            return
     indices = _epoch_prompt_indices(prompts, epoch, seed=seed)
-    for start in range(0, len(indices), batch_size):
-        yield [
-            _epoch_online_prompt(prompts[index], index, epoch, prompt_epochs)
-            for index in indices[start : start + batch_size]
-        ]
+    for start in range(first, len(indices), batch_size):
+        batch = []
+        for offset, index in enumerate(indices[start : start + batch_size], start):
+            position = epoch * len(prompts) + offset
+            if (
+                progress is not None
+                and position < progress.next_position
+                and position not in progress.pending
+            ):
+                continue
+            item = _epoch_online_prompt(prompts[index], index, epoch, prompt_epochs)
+            if progress is not None:
+                item = dict(item, task_id=f"position-{position}")
+            batch.append(item)
+        if batch:
+            yield batch
 
 
 def _assemble_server_rollout_workers(
@@ -964,6 +1030,7 @@ def build_disagg_online_producer(
     prompt_epochs: int = 1,
     prompt_seed: int = 0,
     prompt_ingest_batch_size: int = 4096,
+    online_progress: Optional[OnlineProgress] = None,
 ):
     """Producer side of an ONLINE disaggregated run (rollout pool).
 
@@ -984,6 +1051,9 @@ def build_disagg_online_producer(
     closes the channel; a failure publishes a distinct failure sentinel.
     ``peer_wait_timeout_s`` bounds a backpressure wait when the consumer dies
     before it can publish its stop sentinel.
+
+    With ``online_progress``, identify tasks by shuffled stream position and
+    skip checkpointed positions before materializing prompt payloads.
 
     ``prompt_epochs`` repeats the prompt stream on the producer side by minting
     epoch-tagged task/sample ids. Each pass uses the deterministic
@@ -1539,6 +1609,7 @@ def build_disagg_online_producer(
                     prompt_epochs,
                     seed=prompt_seed,
                     batch_size=feed_size,
+                    progress=online_progress,
                 )
                 for batch_index, prompt_batch in enumerate(epoch_batches):
                     yield epoch, batch_index, prompt_batch
@@ -1722,6 +1793,7 @@ def build_disagg_online_consumer(
     async_ack: Optional[bool] = None,
     consumer_dispatch: str = "cost_balanced",
     dispatch_num_anchors: int = 512,
+    online_progress: Optional[OnlineProgress] = None,
 ):
     """Consumer (trainer) side of an ONLINE disaggregated run.
 
@@ -1736,7 +1808,9 @@ def build_disagg_online_consumer(
     shared feature-store objects after durable acknowledgement while other SP
     peers retire only their process-local consumer tracking.
 
-    ``resume_from`` is consumer-only. Rank 0 reconciles the retained SQLite
+    With ``online_progress``, the producer reconstructs the remaining stream
+    and the consumer uses a fresh ledger. By default, ``resume_from`` is
+    consumer-only. Rank 0 reconciles the retained SQLite
     ledger, skips optimizer-durable refs, requeues the unacked tail, and requires
     the durable marker to match the checkpoint step. The producer and original
     data plane must still be available; this does not restart a producer.
@@ -1831,6 +1905,7 @@ def build_disagg_online_consumer(
             controller = DPAckController(
                 run_id,
                 is_authority=True,
+                on_durable_ack=online_progress.acknowledge if online_progress else None,
                 metadata_store=store,
                 feature_store=feature_store,
                 process_group=ack_group,
@@ -1839,7 +1914,7 @@ def build_disagg_online_consumer(
             skip_ids = None
             requeued_ids = None
             committed = store.committed_count()
-            if resume_from is None:
+            if resume_from is None or online_progress is not None:
                 if committed > 0:
                     raise ValueError(
                         f"metadata store already holds {committed} committed "
@@ -1915,7 +1990,7 @@ def build_disagg_online_consumer(
                     consumer_dispatch,
                     layout.dp_size * batch_size * accumulation_steps,
                 ),
-                allow_existing=resume_from is not None,
+                allow_existing=resume_from is not None and online_progress is None,
             )
         except BaseException as exc:
             setup_exc = exc
@@ -2065,6 +2140,9 @@ def build_disagg_online_consumer(
                 "queue": queue,
                 "prepositioned": resume_from is not None,
                 "defer_ack_until_durable": True,
+                "online_progress": (
+                    online_progress.snapshot if online_progress else None
+                ),
             },
             model=draft_model,
             optimizer_factory=optimizer_factory,

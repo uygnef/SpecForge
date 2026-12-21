@@ -186,6 +186,7 @@ class DPAckController(DataFlowController):
         feature_store=None,
         process_group: Optional[Any] = None,
         cleanup_local: bool = True,
+        on_durable_ack: Optional[Callable[[List[str]], None]] = None,
         **kwargs,
     ) -> None:
         super().__init__(run_id, **kwargs)
@@ -200,6 +201,7 @@ class DPAckController(DataFlowController):
         )
         self.feature_store = feature_store
         self.cleanup_local = cleanup_local
+        self.on_durable_ack = on_durable_ack
         self._cleanup_boundary = 0
         self._cleanup_pending: OrderedDict[str, int] = OrderedDict()
 
@@ -225,6 +227,8 @@ class DPAckController(DataFlowController):
                     global_step=global_step,
                     optimizer_durable=optimizer_durable,
                 )
+                if optimizer_durable and self.on_durable_ack is not None:
+                    self.on_durable_ack(union)
             except BaseException as exc:
                 commit_error = f"{type(exc).__name__}: {exc}"
         commit_error = self._sync_error(commit_error)

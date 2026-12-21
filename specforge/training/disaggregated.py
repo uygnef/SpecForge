@@ -692,6 +692,23 @@ def _build_online(
 
     modality = cfg.model.input_modality
     streaming = algorithm.providers.server_streaming_for(modality)
+    online_progress = None
+    if cfg.training.rebuild_online_stream:
+        from specforge.launch import OnlineProgress
+        from specforge.training.assembly import _prompt_cache_key
+
+        dp, accumulation = _online_dp_and_accumulation(cfg)
+        plan = {
+            "prompts": _prompt_cache_key(cfg),
+            "epochs": cfg.training.num_epochs,
+            "seed": _online_prompt_seed(cfg),
+            "batch": dp * accumulation * cfg.training.batch_size,
+        }
+        online_progress = (
+            OnlineProgress.restore(cfg.resume_path, cfg.run_id, plan)
+            if cfg.resume_path
+            else OnlineProgress(plan)
+        )
     channel_path = _env("DISAGG_REF_CHANNEL")
     if cfg.training.role == "producer":
         trainer_cfg = cfg.deployment.trainer
@@ -838,6 +855,7 @@ def _build_online(
             target_repr = streaming.target_representation
             peer_wait_timeout_s = _optional_timeout_s("DISAGG_PEER_WAIT_TIMEOUT")
             _workers, drive = build_disagg_online_producer(
+                online_progress=online_progress,
                 algorithm=algorithm,
                 modality=modality,
                 prompts=prompts,
@@ -982,6 +1000,7 @@ def _build_online(
         streaming = algorithm.providers.server_streaming_for(modality)
         per_sample_transform = streaming.create_sample_transform(cfg, topology)
         trainer = build_disagg_online_consumer(
+            online_progress=online_progress,
             algorithm=algorithm,
             modality=modality,
             feature_store=store,

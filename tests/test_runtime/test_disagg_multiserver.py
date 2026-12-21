@@ -679,6 +679,32 @@ class TestMultiServerProducer(unittest.TestCase):
         self.assertIn("injected abort failure", str(raised.exception))
         self.assertIn("cleanup", channel.failure())
 
+    def test_rebuild_recaptures_holes_even_across_epochs(self):
+        from specforge.launch import OnlineProgress
+
+        progress = OnlineProgress({"batch": 2})
+        progress.acknowledge(["run0:position-0", "run0:position-2"])
+        progress.acknowledge(["run0:position-3", "run0:position-5"])
+        self.assertEqual(progress.snapshot(2)["pending"], [1, 4])
+        backend = _FakeMooncakeStore()
+        stub = _StubCaptureServer(backend)
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        channel = StreamingRefChannel(os.path.join(self._workdir(), "refs.jsonl"))
+        _, drive = _build(
+            [_adapter(store, stub)],
+            _prompts(4),
+            store,
+            channel,
+            prompt_epochs=2,
+            online_progress=progress,
+            prompt_ingest_batch_size=1,
+        )
+        self.assertEqual(drive(), 4)
+        self.assertEqual(
+            set(_published_sample_ids(channel.path)),
+            {f"run0:position-{i}" for i in (1, 4, 6, 7)},
+        )
+
     def test_prompt_epochs_republish_with_unique_sample_ids(self):
         backend = _FakeMooncakeStore()
         stub = _StubCaptureServer(backend)

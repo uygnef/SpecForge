@@ -2579,6 +2579,20 @@ class LaunchPlanTest(unittest.TestCase):
         ).render()
         self.assertNotIn("user:pass", malformed_port)
 
+    def test_online_rebuild_launches_both_with_a_fresh_database(self):
+        with tempfile.TemporaryDirectory() as root:
+            raw = _config(mode="disaggregated").model_dump()
+            raw["deployment"]["disaggregated"]["control_dir"] = root
+            raw["training"].update(
+                resume_from="/checkpoint/latest", rebuild_online_stream=True
+            )
+            cfg = Config.model_validate(raw)
+            plan = build_launch_plan(cfg, config_path="run.yaml", env=MOONCAKE_ENV)
+            self.assertEqual(plan.role, "both")
+            open(os.path.join(root, "consumer.sqlite"), "a").close()
+            with self.assertRaisesRegex(ValueError, "fresh attempt path"):
+                build_launch_plan(cfg, config_path="run.yaml", env=MOONCAKE_ENV)
+
     def test_explicit_both_rejects_consumer_only_resume(self):
         cfg = _config(mode="disaggregated")
         raw = cfg.model_dump()

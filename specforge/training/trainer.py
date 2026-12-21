@@ -104,6 +104,7 @@ class Trainer:
         if runtime.name not in RUNTIMES:
             raise ValueError(f"unknown training runtime {runtime.name!r}")
         ref_source = dict(ref_source)
+        online_progress = ref_source.pop("online_progress", None)
         data_prepositioned = bool(ref_source.pop("prepositioned", False))
         defer_queue_ack = bool(ref_source.pop("defer_ack_until_durable", False))
         if data_prepositioned and "queue" not in ref_source:
@@ -673,7 +674,10 @@ class Trainer:
             logger=logger,
             ack_fn=ack_fn,
             checkpoint_manager=CheckpointManager(
-                output_dir, run_id, max_checkpoints=max_checkpoints
+                output_dir,
+                run_id,
+                max_checkpoints=max_checkpoints,
+                online_progress=online_progress,
             ),
             checkpoint_extra=persisted_contract,
             start_step=resume["global_step"] if resume else 0,

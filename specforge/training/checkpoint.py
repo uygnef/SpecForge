@@ -51,12 +51,14 @@ class CheckpointManager:
         run_id: str,
         *,
         max_checkpoints: int = 0,
+        online_progress: Optional[Callable[[int], dict]] = None,
         best_metric: str = "eval/simulated_acc_len",
         best_min_delta: float = 0.0,
     ) -> None:
         self.output_dir = output_dir
         self.run_id = run_id
         self.max_checkpoints = max_checkpoints
+        self.online_progress = online_progress
         self.best_metric = best_metric
         self.best_min_delta = best_min_delta
         self.best_score: Optional[float] = None
@@ -131,6 +133,8 @@ class CheckpointManager:
         try:
             if self.is_rank0():
                 if state is not None:
+                    if self.online_progress is not None:
+                        state["online_progress"] = self.online_progress(step)
                     if "canonical_draft_config" in state:
                         self._atomic_json(
                             state["canonical_draft_config"]

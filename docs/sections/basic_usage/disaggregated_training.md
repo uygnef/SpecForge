@@ -183,10 +183,9 @@ Mooncake deployment. The optional
 `deployment.disaggregated.managed_local` profile is a separate, explicit
 single-node development convenience: when configured, it owns local Mooncake
 and capture-server processes and derives their endpoints. Omitting that block
-preserves the external-services behavior exactly. Managed-local launch is for a
-fresh online Mooncake run with automatic producer + consumer supervision; it is
-not a remote scheduler, resume path, existing-torchrun path, or replacement for
-explicit producer and consumer pools.
+preserves the external-services behavior exactly. Managed-local launch owns a
+fresh online Mooncake stack with automatic producer and consumer supervision.
+It can [rebuild a checkpointed stream](#resume-and-freshness) on a fresh stack.
 
 The historical self-contained DFlash and Domino topologies each record one
 TP=1 capture server on GPU 0 and a DP=7 trainer on GPUs 1–7:
@@ -532,8 +531,30 @@ supervisor handles that lifecycle.
 ## Resume and freshness
 
 For every new online attempt, the consumer database and its WAL/SHM sidecars
-must not exist. The launcher checks that rule on global rank 0. Resume requires
-the retained database and a matching checkpoint:
+must not exist. The launcher checks that rule on global rank 0.
+
+### Rebuild after losing the producer and feature store
+
+Set `training.rebuild_online_stream=true` **from the first launch**. For a
+restart, use the same run ID, immutable prompt data, preprocessing, seed, epoch
+count and trainer topology. Start fresh capture services and use a new control
+directory and database. With automatic role selection both processes restart.
+
+```bash
+specforge train -c run.yaml training.rebuild_online_stream=true
+specforge train -c run.yaml training.rebuild_online_stream=true \
+  training.resume_from=outputs/run/run-latest \
+  deployment.disaggregated.control_dir=control/attempt-2
+```
+
+Each checkpoint stores the next shuffled position and the unacknowledged gaps
+below it. The producer regenerates those gaps and the remaining prompts.
+Updates since the checkpoint are replayed. Concurrent capture can change
+batch order. Checkpoints without this state cannot rebuild the stream.
+
+### Resume only the consumer (default)
+
+This mode requires the retained database and a matching checkpoint.
 
 ```bash
 specforge train -c run.yaml --role consumer \

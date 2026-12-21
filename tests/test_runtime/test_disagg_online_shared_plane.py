@@ -108,7 +108,11 @@ class TestSharedPlaneConsumerResume(unittest.TestCase):
             captured.update(kwargs)
             return SimpleNamespace()
 
-        if resume_from is not None and self.channel.consumer_quantum() is None:
+        if (
+            resume_from is not None
+            and not kwargs.get("online_progress")
+            and self.channel.consumer_quantum() is None
+        ):
             self.channel.publish_consumer_quantum(1)
         with (
             mock.patch(
@@ -185,6 +189,41 @@ class TestSharedPlaneConsumerResume(unittest.TestCase):
         self.assertEqual(distributor.kwargs["skip_ids"], {"s0"})
         self.assertEqual(distributor.kwargs["requeued_ids"], {"s1"})
         self.assertEqual([item[0] for item in self.features.aborted], ["s0"])
+
+    def test_rebuild_restores_only_the_checkpointed_acknowledgements(self):
+        from specforge.launch import OnlineProgress
+        from specforge.training.checkpoint import CheckpointManager
+
+        plan = {"batch": 1, "seed": 42}
+        _, first, _ = self._build(online_progress=OnlineProgress(plan))
+        controller = first["controller"]
+        controller.ack_train_refs(
+            "t", ["run0:position-1"], global_step=1, optimizer_durable=True
+        )
+        manager = CheckpointManager(
+            self.work, "run0", online_progress=first["ref_source"]["online_progress"]
+        )
+        path = manager.save({"run_id": "run0", "global_step": 1}, 1)
+        controller.ack_train_refs(
+            "t", ["run0:position-0"], global_step=2, optimizer_durable=True
+        )
+        controller.store.close()
+        with self.assertRaisesRegex(ValueError, "incompatible online progress"):
+            OnlineProgress.restore(path, "run0", dict(plan, seed=0))
+
+        self.db = os.path.join(self.work, "new.sqlite")
+        self.channel = StreamingRefChannel(os.path.join(self.work, "fresh.jsonl"))
+        progress = OnlineProgress.restore(path, "run0", plan)
+        self.assertEqual(progress.pending, {0})
+        _, second, _ = self._build(resume_from=path, online_progress=progress)
+        self.assertTrue(second["ref_source"]["prepositioned"])
+        second["controller"].ack_train_refs(
+            "t", ["run0:position-0"], global_step=2, optimizer_durable=True
+        )
+        self.assertEqual(
+            progress.snapshot(2), dict(plan=plan, next_position=2, pending=[])
+        )
+        second["controller"].store.close()
 
     def test_marker_ahead_of_checkpoint_is_rejected(self):
         self._seed_ledger(acked=("s0",), step=2)

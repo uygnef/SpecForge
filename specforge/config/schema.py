@@ -1209,6 +1209,8 @@ class TrainingConfig(StrictConfigModel):
     max_checkpoints: int = Field(default=0, ge=0)
     #: resume target: a checkpoint dir / file:// URI / run root.
     resume_from: Optional[str] = None
+    #: Save the shuffled stream position and regenerate pending features on resume.
+    rebuild_online_stream: bool = False
     #: ``all`` is an offline colocated run. Online runs launch producer and
     #: consumer as separate ``specforge train`` processes with the same config
     #: and different roles.
@@ -1471,7 +1473,7 @@ class Config(StrictConfigModel):
                 raise ValueError(
                     "managed_local requires the persisted training role to be auto"
                 )
-            if self.resume_path is not None:
+            if self.resume_path is not None and not self.training.rebuild_online_stream:
                 raise ValueError("managed_local does not support resume")
             if (
                 self.deployment.disaggregated.server_capture_prefix_cache is True
@@ -1575,7 +1577,12 @@ class Config(StrictConfigModel):
             validate_receive_buffers(
                 disagg.receive_buffers, effective_protocol, sp_size=sp_size
             )
-        if self.training.role == "producer" and self.resume_path is not None:
+        if self.training.rebuild_online_stream:
+            if mode != "online" or deployment != "disaggregated":
+                raise ValueError(
+                    "rebuild_online_stream requires online disaggregated training"
+                )
+        elif self.training.role == "producer" and self.resume_path is not None:
             raise ValueError("training.resume_from is valid only for a trainer role")
         if mode == "offline" and self.training.tp_size != 1:
             raise ValueError(
